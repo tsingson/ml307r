@@ -1,18 +1,20 @@
 / {
+	chosen {
+		zephyr,ppp-uart = &uart2;
+	};
+
 	aliases {
-		ml307r-uart = &usart2;
+		ml307r-uart = &uart2;
 	};
 
 	ml307r_ctrl: ml307r-control {
 		compatible = "zephyr,ml307r-control";
-		power-gpios = <&gpioa 4 GPIO_ACTIVE_HIGH>;
-		reset-gpios = <&gpioa 5 GPIO_ACTIVE_LOW>;
+		power-gpios = <&gpio0 25 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&gpio0 26 GPIO_ACTIVE_LOW>;
 	};
 };
 
-&usart2 {
+&uart2 {
 	status = "okay";
 	current-speed = <115200>;
-	pinctrl-0 = <&usart2_tx_pa2 &usart2_rx_pa3>;
-	pinctrl-names = "default";
 };
