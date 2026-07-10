@@ -11,6 +11,8 @@
 #include <zephyr/net/net_if.h>
 #include <zephyr/net/net_ip.h>
 #include <zephyr/net/socket.h>
+#include <zephyr/net/net_mgmt.h>
+#include <zephyr/posix/sys/socket.h>
 
 LOG_MODULE_REGISTER(ml307r_sample, LOG_LEVEL_INF);
 
@@ -189,18 +191,93 @@ static void init_gpio(const struct gpio_dt_spec *spec)
 	}
 }
 
-static void wait_for_network(void)
-{
-	struct net_if *iface = net_if_get_default();
 
-	if (iface == NULL) {
-		LOG_ERR("default net_if not found");
+
+K_SEM_DEFINE(ml307r_link_ready, 0, 1);
+static struct net_mgmt_event_callback ml307r_net_cb;
+
+static void ml307r_log_iface_snapshot(struct net_if *iface)
+{
+	char ifname[CONFIG_NET_INTERFACE_NAME_LEN] = {0};
+	char ipv4[NET_IPV4_ADDR_LEN] = {0};
+	char gw[NET_IPV4_ADDR_LEN] = {0};
+	struct net_in_addr *addr4;
+	struct net_in_addr gw4;
+
+	if (net_if_get_name(iface, ifname, sizeof(ifname)) < 0) {
+		snprintk(ifname, sizeof(ifname), "ppp?");
+	}
+
+	LOG_INF("iface=%s up=%d carrier=%d",
+		ifname, net_if_is_up(iface), net_if_is_carrier_ok(iface));
+
+	addr4 = net_if_ipv4_get_global_addr(iface, NET_ADDR_PREFERRED);
+	if (addr4 != NULL && net_addr_ntop(NET_AF_INET, addr4, ipv4, sizeof(ipv4)) != NULL) {
+		gw4 = net_if_ipv4_get_gw(iface);
+		if (net_addr_ntop(NET_AF_INET, &gw4, gw, sizeof(gw)) == NULL) {
+			snprintk(gw, sizeof(gw), "?");
+		}
+		LOG_INF("ipv4=%s gw=%s", ipv4, gw);
+	} else {
+		LOG_INF("ipv4 not ready yet");
+	}
+}
+
+static void ml307r_net_mgmt_event_handler(struct net_mgmt_event_callback *cb,
+					  uint64_t event,
+					  struct net_if *iface)
+{
+	ARG_UNUSED(cb);
+
+	if (iface != net_if_get_default()) {
 		return;
 	}
 
-	while (!net_if_is_up(iface) || !net_if_is_carrier_ok(iface)) {
-		k_msleep(200);
+	if (event == NET_EVENT_IF_UP) {
+		LOG_INF("NET_EVENT_IF_UP");
+	} else if (event == NET_EVENT_IF_DOWN) {
+		LOG_WRN("NET_EVENT_IF_DOWN");
+	} else if (event == NET_EVENT_PPP_CARRIER_ON) {
+		LOG_INF("NET_EVENT_PPP_CARRIER_ON");
+	} else if (event == NET_EVENT_PPP_CARRIER_OFF) {
+		LOG_WRN("NET_EVENT_PPP_CARRIER_OFF");
+	} else if (event == NET_EVENT_IPV4_ADDR_ADD) {
+		LOG_INF("NET_EVENT_IPV4_ADDR_ADD");
+		ml307r_log_iface_snapshot(iface);
+		k_sem_give(&ml307r_link_ready);
+	} else if (event == NET_EVENT_IPV6_ADDR_ADD) {
+		LOG_INF("NET_EVENT_IPV6_ADDR_ADD");
 	}
+}
+
+static void ml307r_register_net_trace(struct net_if *iface)
+{
+	net_mgmt_init_event_callback(&ml307r_net_cb, ml307r_net_mgmt_event_handler,
+				     NET_EVENT_IF_UP |
+				     NET_EVENT_IF_DOWN |
+				     NET_EVENT_PPP_CARRIER_ON |
+				     NET_EVENT_PPP_CARRIER_OFF |
+				     NET_EVENT_IPV4_ADDR_ADD |
+				     NET_EVENT_IPV6_ADDR_ADD);
+	net_mgmt_add_event_callback(&ml307r_net_cb);
+
+	if (net_if_is_up(iface) &&
+	    net_if_is_carrier_ok(iface) &&
+	    net_if_ipv4_get_global_addr(iface, NET_ADDR_PREFERRED) != NULL) {
+		k_sem_give(&ml307r_link_ready);
+	}
+}
+
+static int wait_for_network(void)
+{
+	int ret = k_sem_take(&ml307r_link_ready, K_SECONDS(60));
+
+	if (ret < 0) {
+		LOG_ERR("network did not become ready in time");
+		return ret;
+	}
+
+	return 0;
 }
 
 static void socket_demo(void)
@@ -325,9 +402,17 @@ int main(void)
 		LOG_DBG("modem_ppp_attach not started yet: %d", ret);
 	}
 
+	ml307r_register_net_trace(net_if_get_default());
+
+
 	k_work_reschedule(&ctx.init_work, K_NO_WAIT);
 
-	wait_for_network();
+	ret = wait_for_network();
+	if (ret < 0) {
+		return ret;
+	}
+
+	ml307r_log_iface_snapshot(net_if_get_default());
 	socket_demo();
 
 	while (1) {
