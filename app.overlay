@@ -1,0 +1,8 @@
+&uart1 {
+	status = "okay";
+	ml307r: ml307r {
+		compatible = "china_mobile,ml307r";
+		power-gpios = <&gpio0 4 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&gpio0 5 GPIO_ACTIVE_LOW>;
+	};
+};
