@@ -1,9 +1,0 @@
-config MODEM_ML307R
-	bool "China Mobile ML307R LTE Modem driver"
-	select MODEM_BACKEND_UART
-	select MODEM_CHAT
-	select MODEM_PPP
-	select NET_PPP
-	select NET_L2_PPP
-	help
-	  Enable support for China Mobile ML307R-DL LTE cellular modem.

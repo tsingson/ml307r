@@ -1,7 +1,16 @@
+/ {
+	chosen {
+		zephyr,net-ppp = &ml307r_net;
+	};
+};
+
 &uart1 {
 	status = "okay";
-	ml307r: ml307r {
-		compatible = "china_mobile,ml307r";
+	current-speed = <115200>;
+
+	/* FIX: 去掉了 @0，并且改了 compatible 属性 */
+	ml307r_net: ml307r_net {
+		compatible = "zephyr,ml307r";
 		power-gpios = <&gpio0 4 GPIO_ACTIVE_HIGH>;
 		reset-gpios = <&gpio0 5 GPIO_ACTIVE_LOW>;
 	};

@@ -1,5 +1,5 @@
 description: China Mobile ML307R-DL LCC Cellular Modem
-compatible: "china_mobile,ml307r"
+compatible: "zephyr,ml307r" # 必须与 app.overlay 保持绝对一致
 include: uart-device.yaml
 
 properties:
