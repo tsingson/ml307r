@@ -1,17 +1,18 @@
 / {
-	chosen {
-		zephyr,net-ppp = &ml307r_net;
+	aliases {
+		ml307r-uart = &usart2;
+	};
+
+	ml307r_ctrl: ml307r-control {
+		compatible = "zephyr,ml307r-control";
+		power-gpios = <&gpioa 4 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&gpioa 5 GPIO_ACTIVE_LOW>;
 	};
 };
 
-&uart1 {
+&usart2 {
 	status = "okay";
 	current-speed = <115200>;
-
-	/* FIX: 去掉了 @0，并且改了 compatible 属性 */
-	ml307r_net: ml307r_net {
-		compatible = "zephyr,ml307r";
-		power-gpios = <&gpio0 4 GPIO_ACTIVE_HIGH>;
-		reset-gpios = <&gpio0 5 GPIO_ACTIVE_LOW>;
-	};
+	pinctrl-0 = <&usart2_tx_pa2 &usart2_rx_pa3>;
+	pinctrl-names = "default";
 };
