@@ -72,6 +72,7 @@ static void socket_demo(void)
 int main(void)
 {
 	int ret;
+	enum ml307r_modem_model model = ML307R_MODEM_MODEL_UNKNOWN;
 	const struct device *modem = DEVICE_DT_GET_ONE(tsingson_ml307r_ppp);
 
 	LOG_INF("ML307R modem_ppp sample");
@@ -84,6 +85,11 @@ int main(void)
 	if (ret < 0) {
 		LOG_ERR("ml307r_driver_start failed: %d", ret);
 		return ret;
+	}
+
+	ret = ml307r_driver_get_model(modem, &model);
+	if (ret == 0 && model == ML307R_MODEM_MODEL_ML307R) {
+		(void)ml307r_driver_cap_print_hello(modem);
 	}
 
 	ret = ml307r_driver_wait_ready(modem, K_SECONDS(NETWORK_READY_TIMEOUT_SEC));

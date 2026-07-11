@@ -59,6 +59,7 @@ struct ml307r_driver_data {
 	bool modem_power_cycled;
 	uint8_t failure_count;
 	uint8_t dial_mode;
+	enum ml307r_modem_model model;
 };
 
 static struct ml307r_driver_data *active_data;
@@ -435,6 +436,7 @@ int ml307r_driver_start(const struct device *dev)
 	data->modem_power_cycled = false;
 	data->failure_count = 0U;
 	data->dial_mode = 0U;
+	data->model = ML307R_MODEM_MODEL_ML307R;
 	data->started = true;
 	active_data = data;
 
@@ -453,6 +455,30 @@ void ml307r_driver_log_status(const struct device *dev)
 {
 	ARG_UNUSED(dev);
 	ml307r_log_iface_snapshot(net_if_get_default());
+}
+
+int ml307r_driver_get_model(const struct device *dev, enum ml307r_modem_model *model)
+{
+	struct ml307r_driver_data *data = dev->data;
+
+	if (model == NULL) {
+		return -EINVAL;
+	}
+
+	*model = data->model;
+	return 0;
+}
+
+int ml307r_driver_cap_print_hello(const struct device *dev)
+{
+	struct ml307r_driver_data *data = dev->data;
+
+	if (data->model != ML307R_MODEM_MODEL_ML307R) {
+		return -ENOTSUP;
+	}
+
+	LOG_INF("hello, copilot");
+	return 0;
 }
 
 static int ml307r_driver_init(const struct device *dev)
