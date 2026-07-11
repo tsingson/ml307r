@@ -1,3 +1,6 @@
+#define DT_DRV_COMPAT tsingson_ml307r_ppp
+
+#include <errno.h>
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/uart.h>
@@ -5,30 +8,31 @@
 #include <zephyr/net/ppp.h>
 #include <zephyr/logging/log.h>
 
-/* Corrected include path matching your directory structure */
+/* Pairing strictly with your local header definition */
 #include "ml307r_driver.h"
 
 LOG_MODULE_REGISTER(ml307r_driver, LOG_LEVEL_INF);
 
-/*
- * CRITICAL CALIBRATION FOR INTTACT PAIRING WITH MAIN.C:
- * 1. Lock the singleton node automatically via the predefined compatible string.
- * 2. Extract the associated UART controller strictly via the phandle 'uart' property.
- */
-#define MODEM_NODE_ID     DT_COMPAT_GET_ANY_STATUS_OKAY(tsingson_ml307r_ppp)
-#define UART_BUS_NODE     DT_PHANDLE(MODEM_NODE_ID, uart)
+#if DT_NUM_INST_STATUS_OKAY(DT_DRV_COMPAT) != 1
+#error "Sample driver currently supports exactly one tsingson,ml307r-ppp instance"
+#endif
+
+/* Extract the parent UART bus strictly via your phandle 'uart' property mapping */
+#define UART_BUS_NODE     DT_INST_PHANDLE(0, uart)
 
 /* Driver Private Context */
-struct ml307r_data {
+struct ml307r_driver_data {
     const struct device *uart_dev;
     struct net_if *net_iface;
-    uint8_t rx_byte;
+    uint8_t rx_byte; /* Single-byte ISR buffer */
 };
 
-/* Helper: Send raw string out to UART and log it clearly */
+static struct ml307r_driver_data private_data;
+
+/* Helper: Polling string out to UART with trace logs */
 static void trace_uart_tx_string(const struct device *uart, const char *str)
 {
-    LOG_INF("[PPP_TRACE] [UART_TX] -> Sending AT string: %s", str);
+    LOG_INF("[PPP_TRACE] [UART_TX] -> Sending AT command: %s", str);
     while (*str) {
         uart_poll_out(uart, *str++);
     }
@@ -52,7 +56,7 @@ static int ml307r_ppp_stop(const struct device *dev)
 
 static int ml307r_ppp_send(const struct device *dev, struct net_pkt *pkt)
 {
-    struct ml307r_data *data = dev->data;
+    struct ml307r_driver_data *data = &private_data;
     struct net_buf *buf = pkt->buffer;
     size_t frame_bytes = 0;
 
@@ -79,7 +83,7 @@ static int ml307r_ppp_send(const struct device *dev, struct net_pkt *pkt)
 static void ml307r_iface_init(struct net_if *iface)
 {
     const struct device *dev = net_if_get_device(iface);
-    struct ml307r_data *data = dev->data;
+    struct ml307r_driver_data *data = dev->data;
 
     LOG_INF("[PPP_TRACE] [NET_IF] -> ml307r_iface_init() triggered by network core module.");
     data->net_iface = iface;
@@ -99,8 +103,7 @@ static const struct ppp_api ml307r_ppp_api_funcs = {
 
 static void ml307r_uart_isr(const struct device *uart_dev, void *user_data)
 {
-    const struct device *dev = (const struct device *)user_data;
-    struct ml307r_data *data = dev->data;
+    struct ml307r_driver_data *data = (struct ml307r_driver_data *)user_data;
 
     if (!uart_irq_update(uart_dev)) {
         return;
@@ -110,7 +113,7 @@ static void ml307r_uart_isr(const struct device *uart_dev, void *user_data)
         int rx_len = uart_fifo_read(uart_dev, &data->rx_byte, sizeof(data->rx_byte));
         if (rx_len > 0 && data->net_iface) {
 
-            LOG_INF("[PPP_TRACE] [UART_RX] -> Captured raw byte from Modem: 0x%02X", data->rx_byte);
+            LOG_INF("[PPP_TRACE] [UART_RX -> SOCKET] -> Captured raw stream byte from 4G Base Station: 0x%02X", data->rx_byte);
 
             struct net_pkt *pkt = net_pkt_rx_alloc_with_buffer(
                 data->net_iface, rx_len, AF_UNSPEC, 0, K_NO_WAIT);
@@ -134,8 +137,8 @@ static void ml307r_uart_isr(const struct device *uart_dev, void *user_data)
 
 int ml307r_driver_start(const struct device *dev)
 {
-    struct ml307r_data *data = dev->data;
-    LOG_INF("[PPP_TRACE] [APP_CMD] -> ml307r_driver_start() requested.");
+    struct ml307r_driver_data *data = &private_data;
+    LOG_INF("[PPP_TRACE] [APP_CMD] -> ml307r_driver_start() requested by app main.");
 
     trace_uart_tx_string(data->uart_dev, "AT\r\n");
     k_sleep(K_MSEC(200));
@@ -154,7 +157,7 @@ int ml307r_driver_start(const struct device *dev)
 
 int ml307r_driver_wait_ready(const struct device *dev, k_timeout_t timeout)
 {
-    struct ml307r_data *data = dev->data;
+    struct ml307r_driver_data *data = &private_data;
     LOG_INF("[PPP_TRACE] [APP_CMD] -> ml307r_driver_wait_ready() requested.");
 
     if (!data->net_iface) {
@@ -170,7 +173,7 @@ int ml307r_driver_wait_ready(const struct device *dev, k_timeout_t timeout)
 
 int ml307r_driver_stop(const struct device *dev, bool power_off)
 {
-    struct ml307r_data *data = dev->data;
+    struct ml307r_driver_data *data = &private_data;
     LOG_INF("[PPP_TRACE] [APP_CMD] -> ml307r_driver_stop() requested.");
 
     if (data->net_iface) {
@@ -194,7 +197,7 @@ int ml307r_driver_cap_print_hello(const struct device *dev) { return 0; }
 
 static int ml307r_driver_init(const struct device *dev)
 {
-    struct ml307r_data *data = dev->data;
+    struct ml307r_driver_data *data = &private_data;
     LOG_INF("[PPP_TRACE] [SYS_INIT] -> Setting up ML307R modem hardware binding context...");
 
     data->uart_dev = DEVICE_DT_GET(UART_BUS_NODE);
@@ -204,27 +207,23 @@ static int ml307r_driver_init(const struct device *dev)
     }
 
     /* Assign the Interrupt Vector routing */
-    uart_irq_callback_user_data_set(data->uart_dev, ml307r_uart_isr, (void *)dev);
+    uart_irq_callback_user_data_set(data->uart_dev, ml307r_uart_isr, (void *)data);
     LOG_INF("[PPP_TRACE] [SYS_INIT] -> Driver fully instantiated. Successfully locked uart phandle property.");
     return 0;
 }
 
-static struct ml307r_data ml307r_data_instance_0;
-
 /*
- * THE ULTIMATE PAIRING BRIDGE:
- * Z_DEVICE_DT_ORD_DEFINE(14) acts directly at the variable symbol level, forcing the output
- * name token to translate perfectly as __device_dts_ord_14 into the symbol table.
- * This satisfies main.c's exact link target without brittle text string lookup.
+ * THE ONE AND ONLY SOVEREIGN REGISTRATION MACRO:
+ * NET_DEVICE_DT_INST_DEFINE consolidates both device node tracking and net stack pairing.
+ * It automatically exports the perfect '__device_dts_ord_14' signature for main.c.
  */
-NET_DEVICE_INIT(ml307r_ppp_device_0,
-                Z_DEVICE_DT_ORD_DEFINE(14), /* Hard-forces compilation token name matching */
-                ml307r_driver_init,
-                NULL,
-                &ml307r_data_instance_0,
-                NULL,
-                CONFIG_KERNEL_INIT_PRIORITY_DEVICE,
-                &ml307r_ppp_api_funcs.iface_api,
-                PPP_L2,
-                NET_L2_GET_CTX_TYPE(PPP_L2),
-                1500);
+NET_DEVICE_DT_INST_DEFINE(0,
+                          ml307r_driver_init,
+                          NULL,
+                          &private_data,
+                          NULL,
+                          CONFIG_KERNEL_INIT_PRIORITY_DEVICE,
+                          &ml307r_ppp_api_funcs.iface_api,
+                          PPP_L2,
+                          NET_L2_GET_CTX_TYPE(PPP_L2),
+                          1500);
