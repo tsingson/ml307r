@@ -38,6 +38,8 @@ LOG_MODULE_REGISTER(ml307r_sample, LOG_LEVEL_INF);
 #define TEST_SERVER_IP      "1.1.1.1"
 #define TEST_SERVER_PORT    80
 #define RAW_HTTP_GET        "GET / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n"
+#define ML307R_APN          "CMNET"
+#define ML307R_DIAL_CMD     "ATD*99#"
 
 #define NETWORK_READY_TIMEOUT_SEC 60
 #define SOCKET_TIMEOUT_SEC         5
@@ -73,6 +75,10 @@ static void ml307r_init_iface(struct net_if *iface);
 static void ml307r_chat_callback(struct modem_chat *chat,
 				 enum modem_chat_script_result result,
 				 void *user_data);
+static void ml307r_dial_fail_callback(struct modem_chat *chat, char **argv, uint16_t argc,
+				      void *user_data);
+static void ml307r_not_attached_callback(struct modem_chat *chat, char **argv, uint16_t argc,
+					 void *user_data);
 static void ml307r_log_iface_snapshot(struct net_if *iface);
 static void ml307r_net_mgmt_event_handler(struct net_mgmt_event_callback *cb,
 					  uint64_t event,
@@ -84,8 +90,20 @@ MODEM_PPP_DEFINE(ml307r_ppp, ml307r_init_iface, PPP_INIT_PRIO, 1500, PPP_BUF_SIZ
 MODEM_CHAT_MATCH_DEFINE(ml307r_ok_match, "OK", "", NULL);
 MODEM_CHAT_MATCH_DEFINE(ml307r_connect_match, "CONNECT", "", NULL);
 MODEM_CHAT_MATCH_DEFINE(ml307r_error_match, "ERROR", "", NULL);
+static const struct modem_chat_match ml307r_dial_error_partial =
+	MODEM_CHAT_MATCH_INITIALIZER("ERROR", "", ml307r_dial_fail_callback, false, true);
+static const struct modem_chat_match ml307r_dial_no_carrier_partial =
+	MODEM_CHAT_MATCH_INITIALIZER("NO CARRIER", "", ml307r_dial_fail_callback, false, true);
+static const struct modem_chat_match ml307r_dial_busy_partial =
+	MODEM_CHAT_MATCH_INITIALIZER("BUSY", "", ml307r_dial_fail_callback, false, true);
+static const struct modem_chat_match ml307r_dial_no_answer_partial =
+	MODEM_CHAT_MATCH_INITIALIZER("NO ANSWER", "", ml307r_dial_fail_callback, false, true);
 static const struct modem_chat_match ml307r_cpin_ready_partial =
 	MODEM_CHAT_MATCH_INITIALIZER("+CPIN: READY", "", NULL, false, true);
+static const struct modem_chat_match ml307r_cgatt_attached_partial =
+	MODEM_CHAT_MATCH_INITIALIZER("+CGATT: 1", "", NULL, false, true);
+static const struct modem_chat_match ml307r_cgatt_not_attached_partial =
+	MODEM_CHAT_MATCH_INITIALIZER("+CGATT: 0", "", ml307r_not_attached_callback, false, true);
 
 MODEM_CHAT_MATCHES_DEFINE(ml307r_resp_cpin_ready,
 	ml307r_cpin_ready_partial,
@@ -95,6 +113,25 @@ MODEM_CHAT_MATCHES_DEFINE(ml307r_resp_cpin_ready,
 MODEM_CHAT_MATCHES_DEFINE(ml307r_resp_ok_or_error,
 	ml307r_error_match,
 	MODEM_CHAT_MATCH("OK", "", NULL));
+
+MODEM_CHAT_MATCHES_DEFINE(ml307r_resp_cgatt_status,
+	ml307r_cgatt_attached_partial,
+	ml307r_cgatt_not_attached_partial,
+	ml307r_error_match,
+	MODEM_CHAT_MATCH("OK", "", NULL));
+
+MODEM_CHAT_MATCHES_DEFINE(ml307r_abort_matches,
+	MODEM_CHAT_MATCH("NO CARRIER", "", NULL),
+	MODEM_CHAT_MATCH("NO DIALTONE", "", NULL),
+	MODEM_CHAT_MATCH("BUSY", "", NULL),
+	MODEM_CHAT_MATCH("NO ANSWER", "", NULL));
+
+MODEM_CHAT_MATCHES_DEFINE(ml307r_resp_dial,
+	ml307r_connect_match,
+	ml307r_dial_error_partial,
+	ml307r_dial_no_carrier_partial,
+	ml307r_dial_busy_partial,
+	ml307r_dial_no_answer_partial);
 
 /* Common unsolicited lines seen on ML307R bring-up */
 MODEM_CHAT_MATCHES_DEFINE(ml307r_unsol_matches,
@@ -109,12 +146,13 @@ MODEM_CHAT_SCRIPT_CMDS_DEFINE(ml307r_connect_cmds,
 	MODEM_CHAT_SCRIPT_CMD_RESP("AT", ml307r_ok_match),
 	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("ATE0", ml307r_resp_ok_or_error),
 	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CPIN?", ml307r_resp_cpin_ready),
-	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CGDCONT=1,\"IP\",\"\"", ml307r_resp_ok_or_error),
+	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CGDCONT=1,\"IP\",\"" ML307R_APN "\"", ml307r_resp_ok_or_error),
 	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CGATT=1", ml307r_resp_ok_or_error),
-	MODEM_CHAT_SCRIPT_CMD_RESP("ATD*99***1#", ml307r_connect_match));
+	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CGATT?", ml307r_resp_cgatt_status),
+	MODEM_CHAT_SCRIPT_CMD_RESP_MULT(ML307R_DIAL_CMD, ml307r_resp_dial));
 
-MODEM_CHAT_SCRIPT_NO_ABORT_DEFINE(ml307r_connect_script, ml307r_connect_cmds, ml307r_chat_callback,
-				  60);
+MODEM_CHAT_SCRIPT_DEFINE(ml307r_connect_script, ml307r_connect_cmds, ml307r_abort_matches,
+			 ml307r_chat_callback, 60);
 
 static void ml307r_power_cycle(void)
 {
@@ -217,7 +255,11 @@ static void ml307r_chat_callback(struct modem_chat *chat,
 	ARG_UNUSED(chat);
 
 	if (result != MODEM_CHAT_SCRIPT_RESULT_SUCCESS) {
-		LOG_ERR("AT negotiation failed, retrying");
+		if (result == MODEM_CHAT_SCRIPT_RESULT_TIMEOUT) {
+			LOG_ERR("AT negotiation timed out (dial did not reach CONNECT), retrying");
+		} else {
+			LOG_ERR("AT negotiation aborted by modem (e.g. NO CARRIER/BUSY), retrying");
+		}
 		net_if_carrier_off(modem_ppp_get_iface(&ml307r_ppp));
 		k_work_reschedule(&c->init_work, K_SECONDS(5));
 		return;
@@ -238,6 +280,28 @@ static void ml307r_chat_callback(struct modem_chat *chat,
 	}
 
 	net_if_carrier_on(modem_ppp_get_iface(&ml307r_ppp));
+}
+
+static void ml307r_dial_fail_callback(struct modem_chat *chat, char **argv, uint16_t argc,
+				      void *user_data)
+{
+	ARG_UNUSED(argv);
+	ARG_UNUSED(argc);
+	ARG_UNUSED(user_data);
+
+	LOG_ERR("PPP dial failed on %s", ML307R_DIAL_CMD);
+	modem_chat_script_abort(chat);
+}
+
+static void ml307r_not_attached_callback(struct modem_chat *chat, char **argv, uint16_t argc,
+					 void *user_data)
+{
+	ARG_UNUSED(argv);
+	ARG_UNUSED(argc);
+	ARG_UNUSED(user_data);
+
+	LOG_WRN("network not attached yet (+CGATT: 0), retrying");
+	modem_chat_script_abort(chat);
 }
 
 static void init_gpio(const struct gpio_dt_spec *spec)
