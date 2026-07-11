@@ -83,27 +83,38 @@ MODEM_PPP_DEFINE(ml307r_ppp, ml307r_init_iface, PPP_INIT_PRIO, 1500, PPP_BUF_SIZ
 
 MODEM_CHAT_MATCH_DEFINE(ml307r_ok_match, "OK", "", NULL);
 MODEM_CHAT_MATCH_DEFINE(ml307r_connect_match, "CONNECT", "", NULL);
+MODEM_CHAT_MATCH_DEFINE(ml307r_error_match, "ERROR", "", NULL);
+static const struct modem_chat_match ml307r_cpin_ready_partial =
+	MODEM_CHAT_MATCH_INITIALIZER("+CPIN: READY", "", NULL, false, true);
+
+MODEM_CHAT_MATCHES_DEFINE(ml307r_resp_cpin_ready,
+	ml307r_cpin_ready_partial,
+	ml307r_error_match,
+	MODEM_CHAT_MATCH("OK", "", NULL));
+
+MODEM_CHAT_MATCHES_DEFINE(ml307r_resp_ok_or_error,
+	ml307r_error_match,
+	MODEM_CHAT_MATCH("OK", "", NULL));
 
 /* Common unsolicited lines seen on ML307R bring-up */
 MODEM_CHAT_MATCHES_DEFINE(ml307r_unsol_matches,
 	MODEM_CHAT_MATCH("+MATREADY", "", NULL),
 	MODEM_CHAT_MATCH("RDY", "", NULL),
-	MODEM_CHAT_MATCH("READY", "", NULL));
-
-MODEM_CHAT_MATCHES_DEFINE(ml307r_abort_matches,
-	MODEM_CHAT_MATCH("ERROR", "", NULL));
+	MODEM_CHAT_MATCH("READY", "", NULL),
+	MODEM_CHAT_MATCH("+CPIN: READY", "", NULL),
+	MODEM_CHAT_MATCH_WILDCARD("+CEREG: ?,?", "", NULL),
+	MODEM_CHAT_MATCH_WILDCARD("+CGREG: ?,?", "", NULL));
 
 MODEM_CHAT_SCRIPT_CMDS_DEFINE(ml307r_connect_cmds,
 	MODEM_CHAT_SCRIPT_CMD_RESP("AT", ml307r_ok_match),
-	MODEM_CHAT_SCRIPT_CMD_RESP("ATE0", ml307r_ok_match),
-	MODEM_CHAT_SCRIPT_CMD_RESP("AT+CGDCONT=1,\"IP\",\"CMNET\"", ml307r_ok_match),
-	MODEM_CHAT_SCRIPT_CMD_RESP("ATD*99#", ml307r_connect_match));
+	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("ATE0", ml307r_resp_ok_or_error),
+	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CPIN?", ml307r_resp_cpin_ready),
+	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CGDCONT=1,\"IP\",\"\"", ml307r_resp_ok_or_error),
+	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CGATT=1", ml307r_resp_ok_or_error),
+	MODEM_CHAT_SCRIPT_CMD_RESP("ATD*99***1#", ml307r_connect_match));
 
-MODEM_CHAT_SCRIPT_DEFINE(ml307r_connect_script,
-	ml307r_connect_cmds,
-	ml307r_abort_matches,
-	ml307r_chat_callback,
-	30);
+MODEM_CHAT_SCRIPT_NO_ABORT_DEFINE(ml307r_connect_script, ml307r_connect_cmds, ml307r_chat_callback,
+				  60);
 
 static void ml307r_power_cycle(void)
 {
