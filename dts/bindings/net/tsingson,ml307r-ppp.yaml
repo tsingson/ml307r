@@ -1,0 +1,18 @@
+description: ML307R PPP modem driver node
+compatible: "tsingson,ml307r-ppp"
+
+properties:
+  uart:
+    type: phandle
+    required: true
+    description: UART controller connected to the ML307R AT/PPP port
+
+  power-gpios:
+    type: phandle-array
+    required: false
+    description: GPIO connected to the modem power key
+
+  reset-gpios:
+    type: phandle-array
+    required: false
+    description: GPIO connected to the modem reset pin

@@ -72,22 +72,27 @@ static void socket_demo(void)
 int main(void)
 {
 	int ret;
+	const struct device *modem = DEVICE_DT_GET_ONE(tsingson_ml307r_ppp);
 
 	LOG_INF("ML307R modem_ppp sample");
+	if (!device_is_ready(modem)) {
+		LOG_ERR("ML307R driver device is not ready");
+		return -ENODEV;
+	}
 
-	ret = ml307r_driver_start();
+	ret = ml307r_driver_start(modem);
 	if (ret < 0) {
 		LOG_ERR("ml307r_driver_start failed: %d", ret);
 		return ret;
 	}
 
-	ret = ml307r_driver_wait_ready(K_SECONDS(NETWORK_READY_TIMEOUT_SEC));
+	ret = ml307r_driver_wait_ready(modem, K_SECONDS(NETWORK_READY_TIMEOUT_SEC));
 	if (ret < 0) {
 		LOG_ERR("network did not become ready in time");
 		return ret;
 	}
 
-	ml307r_driver_log_status();
+	ml307r_driver_log_status(modem);
 	socket_demo();
 
 	while (1) {

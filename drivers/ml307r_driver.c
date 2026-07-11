@@ -6,6 +6,7 @@
 #include <zephyr/logging/log.h>
 #include <zephyr/modem/backend/uart.h>
 #include <zephyr/modem/chat.h>
+#include <zephyr/modem/pipe.h>
 #include <zephyr/modem/ppp.h>
 #include <zephyr/net/net_if.h>
 #include <zephyr/net/net_ip.h>
@@ -16,15 +17,10 @@
 
 LOG_MODULE_REGISTER(ml307r_driver, LOG_LEVEL_INF);
 
-#define ML307R_UART_NODE DT_ALIAS(ml307r_uart)
-#define ML307R_CTRL_NODE DT_NODELABEL(ml307r_ctrl)
+#define DT_DRV_COMPAT tsingson_ml307r_ppp
 
-#if !DT_NODE_EXISTS(ML307R_UART_NODE)
-#error "app.overlay must define alias ml307r-uart"
-#endif
-
-#if !DT_NODE_EXISTS(ML307R_CTRL_NODE)
-#error "app.overlay must define node ml307r_ctrl"
+#if DT_NUM_INST_STATUS_OKAY(DT_DRV_COMPAT) != 1
+#error "Sample driver currently supports exactly one tsingson,ml307r-ppp instance"
 #endif
 
 #define CHAT_RECV_BUF_SIZE 256
@@ -39,13 +35,14 @@ LOG_MODULE_REGISTER(ml307r_driver, LOG_LEVEL_INF);
 #define ML307R_DIAL_CMD_ALT     "ATD*99#"
 #define ML307R_DIAL_CMD_CGDATA  "AT+CGDATA=\"PPP\",1"
 
-static const struct device *const uart_dev = DEVICE_DT_GET(ML307R_UART_NODE);
-static const struct gpio_dt_spec power_gpio = GPIO_DT_SPEC_GET(ML307R_CTRL_NODE, power_gpios);
-static const struct gpio_dt_spec reset_gpio = GPIO_DT_SPEC_GET(ML307R_CTRL_NODE, reset_gpios);
+struct ml307r_driver_config {
+	const struct device *uart;
+	struct gpio_dt_spec power_gpio;
+	struct gpio_dt_spec reset_gpio;
+};
 
-static const uint8_t delimiters[] = {'\r', '\n'};
-
-struct ml307r_context {
+struct ml307r_driver_data {
+	const struct device *self;
 	struct modem_backend_uart uart_backend;
 	struct modem_pipe *uart_pipe;
 	struct modem_chat chat;
@@ -54,14 +51,18 @@ struct ml307r_context {
 	uint8_t uart_rx_buf[UART_RX_BUF_SIZE];
 	uint8_t uart_tx_buf[UART_TX_BUF_SIZE];
 	struct k_work_delayable init_work;
+	struct k_sem link_ready;
+	struct net_mgmt_event_callback net_cb;
+	bool started;
 	bool chat_attached;
 	bool ppp_attached;
+	bool modem_power_cycled;
+	uint8_t failure_count;
 	uint8_t dial_mode;
 };
 
-static struct ml307r_context ctx;
-static K_SEM_DEFINE(ml307r_link_ready, 0, 1);
-static struct net_mgmt_event_callback ml307r_net_cb;
+static struct ml307r_driver_data *active_data;
+static const uint8_t delimiters[] = {'\r', '\n'};
 
 static void ml307r_init_iface(struct net_if *iface);
 static void ml307r_chat_callback(struct modem_chat *chat, enum modem_chat_script_result result,
@@ -70,6 +71,9 @@ static void ml307r_dial_fail_callback(struct modem_chat *chat, char **argv, uint
 				      void *user_data);
 static void ml307r_not_attached_callback(struct modem_chat *chat, char **argv, uint16_t argc,
 					 void *user_data);
+static bool ml307r_raw_at_probe(struct ml307r_driver_data *data);
+static void ml307r_start_chat(struct ml307r_driver_data *data);
+static void ml307r_log_iface_snapshot(struct net_if *iface);
 
 MODEM_PPP_DEFINE(ml307r_ppp, ml307r_init_iface, PPP_INIT_PRIO, 1500, PPP_BUF_SIZE);
 
@@ -105,7 +109,6 @@ MODEM_CHAT_MATCHES_DEFINE(ml307r_abort_matches, MODEM_CHAT_MATCH("NO CARRIER", "
 MODEM_CHAT_MATCHES_DEFINE(ml307r_resp_dial, ml307r_connect_match, ml307r_dial_error_partial,
 			  ml307r_dial_no_carrier_partial, ml307r_dial_busy_partial,
 			  ml307r_dial_no_answer_partial);
-
 MODEM_CHAT_MATCHES_DEFINE(ml307r_unsol_matches, MODEM_CHAT_MATCH("+MATREADY", "", NULL),
 			  MODEM_CHAT_MATCH("RDY", "", NULL), MODEM_CHAT_MATCH("READY", "", NULL),
 			  MODEM_CHAT_MATCH("+CPIN: READY", "", NULL),
@@ -123,7 +126,6 @@ MODEM_CHAT_SCRIPT_CMDS_DEFINE(ml307r_connect_cmds,
 			      MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CGATT?", ml307r_resp_cgatt_status),
 			      MODEM_CHAT_SCRIPT_CMD_RESP_MULT(ML307R_DIAL_CMD_PRIMARY,
 							      ml307r_resp_dial));
-
 MODEM_CHAT_SCRIPT_CMDS_DEFINE(ml307r_connect_cmds_alt,
 			      MODEM_CHAT_SCRIPT_CMD_RESP("AT", ml307r_ok_match),
 			      MODEM_CHAT_SCRIPT_CMD_RESP_MULT("ATE0", ml307r_resp_ok_or_error),
@@ -134,7 +136,6 @@ MODEM_CHAT_SCRIPT_CMDS_DEFINE(ml307r_connect_cmds_alt,
 			      MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CGATT=1", ml307r_resp_ok_or_error),
 			      MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CGATT?", ml307r_resp_cgatt_status),
 			      MODEM_CHAT_SCRIPT_CMD_RESP_MULT(ML307R_DIAL_CMD_ALT, ml307r_resp_dial));
-
 MODEM_CHAT_SCRIPT_CMDS_DEFINE(ml307r_connect_cmds_cgdata,
 			      MODEM_CHAT_SCRIPT_CMD_RESP("AT", ml307r_ok_match),
 			      MODEM_CHAT_SCRIPT_CMD_RESP_MULT("ATE0", ml307r_resp_ok_or_error),
@@ -157,75 +158,72 @@ MODEM_CHAT_SCRIPT_DEFINE(ml307r_connect_script_cgdata, ml307r_connect_cmds_cgdat
 static void init_gpio(const struct gpio_dt_spec *spec)
 {
 	if (spec->port != NULL) {
-		int ret = gpio_pin_configure_dt(spec, GPIO_OUTPUT_INACTIVE);
-		if (ret < 0) {
-			LOG_ERR("GPIO configure failed: %d", ret);
-		}
+		(void)gpio_pin_configure_dt(spec, GPIO_OUTPUT_INACTIVE);
 	}
 }
 
-static void ml307r_power_cycle(void)
+static void ml307r_power_cycle(struct ml307r_driver_data *data)
 {
-	if (reset_gpio.port != NULL) {
-		(void)gpio_pin_set_dt(&reset_gpio, 1);
+	const struct ml307r_driver_config *cfg = data->self->config;
+
+	if (cfg->reset_gpio.port != NULL) {
+		(void)gpio_pin_set_dt(&cfg->reset_gpio, 1);
 		k_msleep(100);
-		(void)gpio_pin_set_dt(&reset_gpio, 0);
+		(void)gpio_pin_set_dt(&cfg->reset_gpio, 0);
 	}
 
-	if (power_gpio.port != NULL) {
-		(void)gpio_pin_set_dt(&power_gpio, 1);
+	if (cfg->power_gpio.port != NULL) {
+		(void)gpio_pin_set_dt(&cfg->power_gpio, 1);
 		k_msleep(2000);
-		(void)gpio_pin_set_dt(&power_gpio, 0);
+		(void)gpio_pin_set_dt(&cfg->power_gpio, 0);
 		k_msleep(4000);
 	}
 }
 
-static void ml307r_raw_at_probe(void)
+static bool ml307r_raw_at_probe(struct ml307r_driver_data *data)
 {
 	static const uint8_t at_cmd[] = "AT\r\n";
 	uint8_t buf[64];
 	int ret;
 	int64_t deadline = k_uptime_get() + 3000;
 
-	ret = modem_pipe_transmit(ctx.uart_pipe, at_cmd, sizeof(at_cmd) - 1);
+	ret = modem_pipe_transmit(data->uart_pipe, at_cmd, sizeof(at_cmd) - 1);
 	if (ret < 0) {
-		LOG_ERR("raw AT tx failed: %d", ret);
-		return;
+		return false;
 	}
 
 	while (k_uptime_get() < deadline) {
-		ret = modem_pipe_receive(ctx.uart_pipe, buf, sizeof(buf) - 1);
+		ret = modem_pipe_receive(data->uart_pipe, buf, sizeof(buf) - 1);
 		if (ret > 0) {
 			buf[ret] = '\0';
 			LOG_INF("raw AT rx (%d): %s", ret, buf);
-			return;
+			return true;
 		}
 		k_msleep(20);
 	}
 
-	LOG_WRN("raw AT probe: no response");
+	return false;
 }
 
-static void ml307r_start_chat(void)
+static void ml307r_start_chat(struct ml307r_driver_data *data)
 {
 	int ret;
 	const struct modem_chat_script *script;
 	const char *dial;
 
-	if (!ctx.chat_attached) {
-		ret = modem_chat_attach(&ctx.chat, ctx.uart_pipe);
+	if (!data->chat_attached) {
+		ret = modem_chat_attach(&data->chat, data->uart_pipe);
 		if (ret < 0) {
-			LOG_ERR("modem_chat_attach failed: %d", ret);
-			k_work_reschedule(&ctx.init_work, K_SECONDS(5));
+			k_work_reschedule(&data->init_work, K_SECONDS(5));
 			return;
 		}
-		ctx.chat_attached = true;
+		data->chat_attached = true;
 	}
 
-	if (ctx.dial_mode == 0U) {
+	if (data->dial_mode == 0U) {
 		script = &ml307r_connect_script;
 		dial = ML307R_DIAL_CMD_PRIMARY;
-	} else if (ctx.dial_mode == 1U) {
+	} else if (data->dial_mode == 1U) {
 		script = &ml307r_connect_script_alt;
 		dial = ML307R_DIAL_CMD_ALT;
 	} else {
@@ -234,11 +232,9 @@ static void ml307r_start_chat(void)
 	}
 
 	LOG_INF("dial script using: %s", dial);
-
-	ret = modem_chat_run_script_async(&ctx.chat, script);
+	ret = modem_chat_run_script_async(&data->chat, script);
 	if (ret < 0) {
-		LOG_ERR("modem_chat_run_script_async failed: %d", ret);
-		k_work_reschedule(&ctx.init_work, K_SECONDS(5));
+		k_work_reschedule(&data->init_work, K_SECONDS(5));
 	}
 }
 
@@ -246,64 +242,77 @@ static void ml307r_init_work_handler(struct k_work *work)
 {
 	int ret;
 	struct k_work_delayable *dwork = k_work_delayable_from_work(work);
-	struct ml307r_context *c = CONTAINER_OF(dwork, struct ml307r_context, init_work);
+	struct ml307r_driver_data *data = CONTAINER_OF(dwork, struct ml307r_driver_data, init_work);
 
-	ARG_UNUSED(c);
+	if (!data->modem_power_cycled) {
+		ml307r_power_cycle(data);
+		data->modem_power_cycled = true;
+	}
 
-	ml307r_power_cycle();
-
-	ret = modem_pipe_open(ctx.uart_pipe, K_SECONDS(1));
+	ret = modem_pipe_open(data->uart_pipe, K_SECONDS(1));
 	if (ret < 0) {
-		LOG_ERR("modem_pipe_open failed: %d", ret);
-		k_work_reschedule(&ctx.init_work, K_SECONDS(5));
+		data->modem_power_cycled = false;
+		k_work_reschedule(&data->init_work, K_SECONDS(5));
 		return;
 	}
 
-	ml307r_raw_at_probe();
-	ml307r_start_chat();
+	if (!ml307r_raw_at_probe(data)) {
+		(void)modem_pipe_close(data->uart_pipe, K_SECONDS(1));
+		data->chat_attached = false;
+		data->modem_power_cycled = false;
+		k_work_reschedule(&data->init_work, K_SECONDS(5));
+		return;
+	}
+
+	ml307r_start_chat(data);
 }
 
 static void ml307r_init_iface(struct net_if *iface)
 {
-	net_if_set_default(iface);
-	net_if_up(iface);
-	net_if_carrier_off(iface);
+	if (active_data != NULL) {
+		net_if_set_default(iface);
+		net_if_up(iface);
+		net_if_carrier_off(iface);
+	}
 }
 
 static void ml307r_chat_callback(struct modem_chat *chat, enum modem_chat_script_result result,
 				 void *user_data)
 {
 	int ret;
-	struct ml307r_context *c = user_data;
+	struct ml307r_driver_data *data = user_data;
 
 	ARG_UNUSED(chat);
 
 	if (result != MODEM_CHAT_SCRIPT_RESULT_SUCCESS) {
-		c->dial_mode = (c->dial_mode + 1U) % 3U;
-		if (result == MODEM_CHAT_SCRIPT_RESULT_TIMEOUT) {
-			LOG_ERR("AT negotiation timed out (dial did not reach CONNECT), retrying");
-		} else {
-			LOG_ERR("AT negotiation aborted by modem (e.g. NO CARRIER/BUSY), retrying");
+		data->dial_mode = (data->dial_mode + 1U) % 3U;
+		if (data->failure_count < UINT8_MAX) {
+			data->failure_count++;
+		}
+
+		if (data->failure_count >= 6U) {
+			(void)modem_pipe_close(data->uart_pipe, K_SECONDS(1));
+			data->chat_attached = false;
+			data->modem_power_cycled = false;
+			data->failure_count = 0U;
 		}
 
 		net_if_carrier_off(modem_ppp_get_iface(&ml307r_ppp));
-		k_work_reschedule(&c->init_work, K_SECONDS(5));
+		k_work_reschedule(&data->init_work, K_SECONDS(5));
 		return;
 	}
 
-	LOG_INF("AT negotiation success, switching to PPP");
-	modem_chat_release(&c->chat);
-	c->chat_attached = false;
+	data->failure_count = 0U;
+	modem_chat_release(&data->chat);
+	data->chat_attached = false;
 
-	if (!c->ppp_attached) {
-		ret = modem_ppp_attach(&ml307r_ppp, c->uart_pipe);
+	if (!data->ppp_attached) {
+		ret = modem_ppp_attach(&ml307r_ppp, data->uart_pipe);
 		if (ret < 0) {
-			LOG_ERR("modem_ppp_attach failed: %d", ret);
-			k_work_reschedule(&c->init_work, K_SECONDS(5));
+			k_work_reschedule(&data->init_work, K_SECONDS(5));
 			return;
 		}
-
-		c->ppp_attached = true;
+		data->ppp_attached = true;
 	}
 
 	net_if_carrier_on(modem_ppp_get_iface(&ml307r_ppp));
@@ -312,17 +321,11 @@ static void ml307r_chat_callback(struct modem_chat *chat, enum modem_chat_script
 static void ml307r_dial_fail_callback(struct modem_chat *chat, char **argv, uint16_t argc,
 				      void *user_data)
 {
-	struct ml307r_context *c = user_data;
+	struct ml307r_driver_data *data = user_data;
 	const char *reason = (argc > 0 && argv[0] != NULL) ? argv[0] : "unknown";
-	const char *dial;
-
-	if (c->dial_mode == 0U) {
-		dial = ML307R_DIAL_CMD_PRIMARY;
-	} else if (c->dial_mode == 1U) {
-		dial = ML307R_DIAL_CMD_ALT;
-	} else {
-		dial = ML307R_DIAL_CMD_CGDATA;
-	}
+	const char *dial = (data->dial_mode == 0U)   ? ML307R_DIAL_CMD_PRIMARY
+			  : (data->dial_mode == 1U) ? ML307R_DIAL_CMD_ALT
+						     : ML307R_DIAL_CMD_CGDATA;
 
 	LOG_ERR("PPP dial failed on %s: %s", dial, reason);
 	modem_chat_script_abort(chat);
@@ -334,8 +337,6 @@ static void ml307r_not_attached_callback(struct modem_chat *chat, char **argv, u
 	ARG_UNUSED(argv);
 	ARG_UNUSED(argc);
 	ARG_UNUSED(user_data);
-
-	LOG_WRN("network not attached yet (+CGATT: 0), retrying");
 	modem_chat_script_abort(chat);
 }
 
@@ -343,119 +344,133 @@ static void ml307r_log_iface_snapshot(struct net_if *iface)
 {
 	char ifname[CONFIG_NET_INTERFACE_NAME_LEN] = {0};
 	char ipv4[NET_IPV4_ADDR_LEN] = {0};
-	char gw[NET_IPV4_ADDR_LEN] = {0};
 	struct net_in_addr *addr4;
-	struct net_in_addr gw4;
 
 	if (net_if_get_name(iface, ifname, sizeof(ifname)) < 0) {
 		snprintk(ifname, sizeof(ifname), "ppp?");
 	}
 
 	LOG_INF("iface=%s up=%d carrier=%d", ifname, net_if_is_up(iface), net_if_is_carrier_ok(iface));
-
 	addr4 = net_if_ipv4_get_global_addr(iface, NET_ADDR_PREFERRED);
 	if (addr4 != NULL && net_addr_ntop(NET_AF_INET, addr4, ipv4, sizeof(ipv4)) != NULL) {
-		gw4 = net_if_ipv4_get_gw(iface);
-		if (net_addr_ntop(NET_AF_INET, &gw4, gw, sizeof(gw)) == NULL) {
-			snprintk(gw, sizeof(gw), "?");
-		}
-
-		LOG_INF("ipv4=%s gw=%s", ipv4, gw);
-	} else {
-		LOG_INF("ipv4 not ready yet");
+		LOG_INF("ipv4=%s", ipv4);
 	}
 }
 
 static void ml307r_net_mgmt_event_handler(struct net_mgmt_event_callback *cb, uint64_t event,
 					  struct net_if *iface)
 {
-	ARG_UNUSED(cb);
+	struct ml307r_driver_data *data = CONTAINER_OF(cb, struct ml307r_driver_data, net_cb);
 
 	if (iface != net_if_get_default()) {
 		return;
 	}
 
-	if (event == NET_EVENT_PPP_CARRIER_ON) {
-		LOG_INF("NET_EVENT_PPP_CARRIER_ON");
-	} else if (event == NET_EVENT_PPP_CARRIER_OFF) {
-		LOG_WRN("NET_EVENT_PPP_CARRIER_OFF");
-	} else if (event == NET_EVENT_IPV4_ADDR_ADD) {
-		LOG_INF("NET_EVENT_IPV4_ADDR_ADD");
+	if (event == NET_EVENT_IPV4_ADDR_ADD) {
 		ml307r_log_iface_snapshot(iface);
-		k_sem_give(&ml307r_link_ready);
+		k_sem_give(&data->link_ready);
 	}
 }
 
-int ml307r_driver_start(void)
+int ml307r_driver_start(const struct device *dev)
 {
 	int ret;
+	struct ml307r_driver_data *data = dev->data;
+	const struct ml307r_driver_config *cfg = dev->config;
 
-	if (!device_is_ready(uart_dev)) {
+	if (data->started) {
+		return 0;
+	}
+
+	if (!device_is_ready(cfg->uart)) {
+		return -ENODEV;
+	}
+	if (cfg->power_gpio.port != NULL && !device_is_ready(cfg->power_gpio.port)) {
+		return -ENODEV;
+	}
+	if (cfg->reset_gpio.port != NULL && !device_is_ready(cfg->reset_gpio.port)) {
 		return -ENODEV;
 	}
 
-	if (power_gpio.port != NULL && !device_is_ready(power_gpio.port)) {
+	init_gpio(&cfg->power_gpio);
+	init_gpio(&cfg->reset_gpio);
+
+	data->uart_pipe = modem_backend_uart_init(&data->uart_backend,
+						  &(const struct modem_backend_uart_config){
+							  .uart = cfg->uart,
+							  .dtr_gpio = NULL,
+							  .receive_buf = data->uart_rx_buf,
+							  .receive_buf_size = sizeof(data->uart_rx_buf),
+							  .transmit_buf = data->uart_tx_buf,
+							  .transmit_buf_size = sizeof(data->uart_tx_buf),
+						  });
+	if (data->uart_pipe == NULL) {
 		return -ENODEV;
 	}
 
-	if (reset_gpio.port != NULL && !device_is_ready(reset_gpio.port)) {
-		return -ENODEV;
-	}
-
-	init_gpio(&power_gpio);
-	init_gpio(&reset_gpio);
-
-	ctx.uart_pipe = modem_backend_uart_init(&ctx.uart_backend,
-						&(const struct modem_backend_uart_config){
-							.uart = uart_dev,
-							.dtr_gpio = NULL,
-							.receive_buf = ctx.uart_rx_buf,
-							.receive_buf_size = sizeof(ctx.uart_rx_buf),
-							.transmit_buf = ctx.uart_tx_buf,
-							.transmit_buf_size = sizeof(ctx.uart_tx_buf),
-						});
-	if (ctx.uart_pipe == NULL) {
-		return -ENODEV;
-	}
-
-	ctx.chat_attached = false;
-	ctx.ppp_attached = false;
-	ctx.dial_mode = 0U;
-
-	k_work_init_delayable(&ctx.init_work, ml307r_init_work_handler);
-
-	ret = modem_chat_init(&ctx.chat, &(const struct modem_chat_config){
-					    .user_data = &ctx,
-					    .receive_buf = ctx.chat_receive_buf,
-					    .receive_buf_size = sizeof(ctx.chat_receive_buf),
-					    .delimiter = (uint8_t *)delimiters,
-					    .delimiter_size = ARRAY_SIZE(delimiters),
-					    .filter = NULL,
-					    .filter_size = 0,
-					    .argv = ctx.chat_argv_buf,
-					    .argv_size = ARRAY_SIZE(ctx.chat_argv_buf),
-					    .unsol_matches = ml307r_unsol_matches,
-					    .unsol_matches_size = ARRAY_SIZE(ml307r_unsol_matches),
-				    });
+	ret = modem_chat_init(&data->chat, &(const struct modem_chat_config){
+						.user_data = data,
+						.receive_buf = data->chat_receive_buf,
+						.receive_buf_size = sizeof(data->chat_receive_buf),
+						.delimiter = (uint8_t *)delimiters,
+						.delimiter_size = ARRAY_SIZE(delimiters),
+						.filter = NULL,
+						.filter_size = 0,
+						.argv = data->chat_argv_buf,
+						.argv_size = ARRAY_SIZE(data->chat_argv_buf),
+						.unsol_matches = ml307r_unsol_matches,
+						.unsol_matches_size = ARRAY_SIZE(ml307r_unsol_matches),
+					});
 	if (ret < 0) {
 		return ret;
 	}
 
-	net_mgmt_init_event_callback(&ml307r_net_cb, ml307r_net_mgmt_event_handler,
+	net_mgmt_init_event_callback(&data->net_cb, ml307r_net_mgmt_event_handler,
 				     NET_EVENT_PPP_CARRIER_ON | NET_EVENT_PPP_CARRIER_OFF |
 					     NET_EVENT_IPV4_ADDR_ADD);
-	net_mgmt_add_event_callback(&ml307r_net_cb);
+	net_mgmt_add_event_callback(&data->net_cb);
 
-	k_work_reschedule(&ctx.init_work, K_NO_WAIT);
+	data->chat_attached = false;
+	data->ppp_attached = false;
+	data->modem_power_cycled = false;
+	data->failure_count = 0U;
+	data->dial_mode = 0U;
+	data->started = true;
+	active_data = data;
+
+	k_work_reschedule(&data->init_work, K_NO_WAIT);
 	return 0;
 }
 
-int ml307r_driver_wait_ready(k_timeout_t timeout)
+int ml307r_driver_wait_ready(const struct device *dev, k_timeout_t timeout)
 {
-	return k_sem_take(&ml307r_link_ready, timeout);
+	struct ml307r_driver_data *data = dev->data;
+
+	return k_sem_take(&data->link_ready, timeout);
 }
 
-void ml307r_driver_log_status(void)
+void ml307r_driver_log_status(const struct device *dev)
 {
+	ARG_UNUSED(dev);
 	ml307r_log_iface_snapshot(net_if_get_default());
 }
+
+static int ml307r_driver_init(const struct device *dev)
+{
+	struct ml307r_driver_data *data = dev->data;
+
+	data->self = dev;
+	k_sem_init(&data->link_ready, 0, 1);
+	k_work_init_delayable(&data->init_work, ml307r_init_work_handler);
+	return 0;
+}
+
+static struct ml307r_driver_data ml307r_data_0;
+static const struct ml307r_driver_config ml307r_cfg_0 = {
+	.uart = DEVICE_DT_GET(DT_INST_PHANDLE(0, uart)),
+	.power_gpio = GPIO_DT_SPEC_INST_GET_OR(0, power_gpios, {0}),
+	.reset_gpio = GPIO_DT_SPEC_INST_GET_OR(0, reset_gpios, {0}),
+};
+
+DEVICE_DT_INST_DEFINE(0, ml307r_driver_init, NULL, &ml307r_data_0, &ml307r_cfg_0, POST_KERNEL,
+		      CONFIG_APPLICATION_INIT_PRIORITY, NULL);

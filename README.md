@@ -7,6 +7,12 @@
 - `drivers/CMakeLists.txt`：驱动实现的编译与选择入口（可通过 `-DML307R_DRIVER_IMPL=<name>` 切换）
 - `src/main.c`：应用层示例（启动驱动、等待网络、做 socket 探针）
 
+驱动入口已按 Zephyr 4.4.1 设备模型实现：
+
+- 使用 devicetree `compatible = "tsingson,ml307r-ppp"`
+- 使用 `DEVICE_DT_INST_DEFINE()` 完成设备实例注册
+- 应用通过 `DEVICE_DT_GET_ONE(tsingson_ml307r_ppp)` 获取驱动设备
+
 ## 目标板
 
 - ESP32 DevKitC (`esp32_devkitc/esp32/procpu`)

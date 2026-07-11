@@ -3,12 +3,9 @@
 		zephyr,ppp-uart = &uart2;
 	};
 
-	aliases {
-		ml307r-uart = &uart2;
-	};
-
-	ml307r_ctrl: ml307r-control {
-		compatible = "zephyr,ml307r-control";
+	ml307r: ml307r-ppp {
+		compatible = "tsingson,ml307r-ppp";
+		uart = <&uart2>;
 		power-gpios = <&gpio0 25 GPIO_ACTIVE_HIGH>;
 		reset-gpios = <&gpio0 26 GPIO_ACTIVE_LOW>;
 	};
