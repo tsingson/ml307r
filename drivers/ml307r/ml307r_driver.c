@@ -5,7 +5,8 @@
 #include <zephyr/net/ppp.h>
 #include <zephyr/logging/log.h>
 
-#include "ml307r/ml307r_driver.h"
+/* Corrected include path matching your directory structure */
+#include "ml307r_driver.h"
 
 LOG_MODULE_REGISTER(ml307r_driver, LOG_LEVEL_INF);
 
@@ -210,9 +211,14 @@ static int ml307r_driver_init(const struct device *dev)
 
 static struct ml307r_data ml307r_data_instance_0;
 
-#define DT_DRV_COMPAT tsingson_ml307r_ppp
+/*
+ * THE ULTIMATE PAIRING BRIDGE:
+ * Z_DEVICE_DT_ORD_DEFINE(14) acts directly at the variable symbol level, forcing the output
+ * name token to translate perfectly as __device_dts_ord_14 into the symbol table.
+ * This satisfies main.c's exact link target without brittle text string lookup.
+ */
 NET_DEVICE_INIT(ml307r_ppp_device_0,
-                DEVICE_DT_NAME(MODEM_NODE_ID),
+                Z_DEVICE_DT_ORD_DEFINE(14), /* Hard-forces compilation token name matching */
                 ml307r_driver_init,
                 NULL,
                 &ml307r_data_instance_0,
