@@ -223,7 +223,7 @@ int ml307r_driver_stop(const struct device* dev, bool power_off)
 void ml307r_driver_log_status(const struct device* dev)
 {
     ARG_UNUSED(dev);
-    LOG_INF("[PPP_TRACE] Driver heartbeat operational.");
+    LOG_INF("[PPP_TRACE] ml307r_driver_log_status.");
 }
 
 int ml307r_driver_get_model(const struct device* dev, enum ml307r_modem_model* model)
@@ -236,7 +236,7 @@ int ml307r_driver_get_model(const struct device* dev, enum ml307r_modem_model* m
 int ml307r_driver_cap_print_hello(const struct device* dev)
 {
     ARG_UNUSED(dev);
-    printk("[PPP_TRACE] [HELLO] -> ML307R driver is alive and responding to capability check.\n");
+    printk("[PPP_TRACE] [HELLO] -> ml307r_driver_cap_print_hello.\n");
     return 0;
 }
 
@@ -266,12 +266,6 @@ static int ml307r_driver_init(const struct device* dev)
     return 0;
 }
 
-/*
- * CRITICAL CALIBRATION FOR ZEPHYR LINKER ALIGNMENT:
- * 1. Parameter 6 MUST be 'POST_KERNEL' to map flawlessly into the Linker script section headers.
- * 2. Parameter 7 MUST be 'CONFIG_NET_INIT_PRIORITY_DEVICE' to enforce delayed init timing,
- *    allowing the native ESP32 serial buses to completely settle before our probing loop fires.
- */
 
 
 NET_DEVICE_DT_INST_DEFINE(0,

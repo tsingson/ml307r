@@ -78,6 +78,7 @@ static void socket_demo(void)
 
 int main(void)
 {
+    k_sleep(K_MSEC(500));
     int ret;
     enum ml307r_modem_model model = ML307R_MODEM_MODEL_UNKNOWN;
     const struct device* modem = DEVICE_DT_GET_ONE(tsingson_ml307r_ppp);
