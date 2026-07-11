@@ -39,7 +39,9 @@ LOG_MODULE_REGISTER(ml307r_sample, LOG_LEVEL_INF);
 #define TEST_SERVER_PORT    80
 #define RAW_HTTP_GET        "GET / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n"
 #define ML307R_APN          "CMNET"
-#define ML307R_DIAL_CMD     "ATD*99#"
+#define ML307R_DIAL_CMD_PRIMARY "ATD*99***1#"
+#define ML307R_DIAL_CMD_ALT     "ATD*99#"
+#define ML307R_DIAL_CMD_CGDATA  "AT+CGDATA=\"PPP\",1"
 
 #define NETWORK_READY_TIMEOUT_SEC 60
 #define SOCKET_TIMEOUT_SEC         5
@@ -64,6 +66,7 @@ struct ml307r_context {
 	struct k_work_delayable init_work;
 	bool chat_attached;
 	bool ppp_attached;
+	uint8_t dial_mode;
 };
 
 static struct ml307r_context ctx;
@@ -149,10 +152,32 @@ MODEM_CHAT_SCRIPT_CMDS_DEFINE(ml307r_connect_cmds,
 	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CGDCONT=1,\"IP\",\"" ML307R_APN "\"", ml307r_resp_ok_or_error),
 	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CGATT=1", ml307r_resp_ok_or_error),
 	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CGATT?", ml307r_resp_cgatt_status),
-	MODEM_CHAT_SCRIPT_CMD_RESP_MULT(ML307R_DIAL_CMD, ml307r_resp_dial));
+	MODEM_CHAT_SCRIPT_CMD_RESP_MULT(ML307R_DIAL_CMD_PRIMARY, ml307r_resp_dial));
+
+MODEM_CHAT_SCRIPT_CMDS_DEFINE(ml307r_connect_cmds_alt,
+	MODEM_CHAT_SCRIPT_CMD_RESP("AT", ml307r_ok_match),
+	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("ATE0", ml307r_resp_ok_or_error),
+	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CPIN?", ml307r_resp_cpin_ready),
+	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CGDCONT=1,\"IP\",\"" ML307R_APN "\"", ml307r_resp_ok_or_error),
+	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CGATT=1", ml307r_resp_ok_or_error),
+	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CGATT?", ml307r_resp_cgatt_status),
+	MODEM_CHAT_SCRIPT_CMD_RESP_MULT(ML307R_DIAL_CMD_ALT, ml307r_resp_dial));
+
+MODEM_CHAT_SCRIPT_CMDS_DEFINE(ml307r_connect_cmds_cgdata,
+	MODEM_CHAT_SCRIPT_CMD_RESP("AT", ml307r_ok_match),
+	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("ATE0", ml307r_resp_ok_or_error),
+	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CPIN?", ml307r_resp_cpin_ready),
+	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CGDCONT=1,\"IP\",\"" ML307R_APN "\"", ml307r_resp_ok_or_error),
+	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CGATT=1", ml307r_resp_ok_or_error),
+	MODEM_CHAT_SCRIPT_CMD_RESP_MULT("AT+CGATT?", ml307r_resp_cgatt_status),
+	MODEM_CHAT_SCRIPT_CMD_RESP_MULT(ML307R_DIAL_CMD_CGDATA, ml307r_resp_dial));
 
 MODEM_CHAT_SCRIPT_DEFINE(ml307r_connect_script, ml307r_connect_cmds, ml307r_abort_matches,
 			 ml307r_chat_callback, 60);
+MODEM_CHAT_SCRIPT_DEFINE(ml307r_connect_script_alt, ml307r_connect_cmds_alt, ml307r_abort_matches,
+			 ml307r_chat_callback, 60);
+MODEM_CHAT_SCRIPT_DEFINE(ml307r_connect_script_cgdata, ml307r_connect_cmds_cgdata,
+			 ml307r_abort_matches, ml307r_chat_callback, 60);
 
 static void ml307r_power_cycle(void)
 {
@@ -199,6 +224,8 @@ static void ml307r_raw_at_probe(void)
 static void ml307r_start_chat(void)
 {
 	int ret;
+	const struct modem_chat_script *script;
+	const char *dial;
 
 	if (!ctx.chat_attached) {
 		ret = modem_chat_attach(&ctx.chat, ctx.uart_pipe);
@@ -210,7 +237,20 @@ static void ml307r_start_chat(void)
 		ctx.chat_attached = true;
 	}
 
-	ret = modem_chat_run_script_async(&ctx.chat, &ml307r_connect_script);
+	if (ctx.dial_mode == 0U) {
+		script = &ml307r_connect_script;
+		dial = ML307R_DIAL_CMD_PRIMARY;
+	} else if (ctx.dial_mode == 1U) {
+		script = &ml307r_connect_script_alt;
+		dial = ML307R_DIAL_CMD_ALT;
+	} else {
+		script = &ml307r_connect_script_cgdata;
+		dial = ML307R_DIAL_CMD_CGDATA;
+	}
+
+	LOG_INF("dial script using: %s", dial);
+
+	ret = modem_chat_run_script_async(&ctx.chat, script);
 	if (ret < 0) {
 		LOG_ERR("modem_chat_run_script_async failed: %d", ret);
 		k_work_reschedule(&ctx.init_work, K_SECONDS(5));
@@ -285,11 +325,20 @@ static void ml307r_chat_callback(struct modem_chat *chat,
 static void ml307r_dial_fail_callback(struct modem_chat *chat, char **argv, uint16_t argc,
 				      void *user_data)
 {
-	ARG_UNUSED(argv);
-	ARG_UNUSED(argc);
-	ARG_UNUSED(user_data);
+	struct ml307r_context *c = user_data;
+	const char *reason = (argc > 0 && argv[0] != NULL) ? argv[0] : "unknown";
+	const char *dial;
 
-	LOG_ERR("PPP dial failed on %s", ML307R_DIAL_CMD);
+	if (c->dial_mode == 0U) {
+		dial = ML307R_DIAL_CMD_PRIMARY;
+	} else if (c->dial_mode == 1U) {
+		dial = ML307R_DIAL_CMD_ALT;
+	} else {
+		dial = ML307R_DIAL_CMD_CGDATA;
+	}
+
+	LOG_ERR("PPP dial failed on %s: %s", dial, reason);
+	c->dial_mode = (c->dial_mode + 1U) % 3U;
 	modem_chat_script_abort(chat);
 }
 
@@ -492,6 +541,7 @@ int main(void)
 
 	ctx.chat_attached = false;
 	ctx.ppp_attached = false;
+	ctx.dial_mode = 0U;
 
 	k_work_init_delayable(&ctx.init_work, ml307r_init_work_handler);
 
