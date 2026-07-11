@@ -6,7 +6,7 @@
 #include <zephyr/net/socket.h>
 #include <zephyr/posix/sys/socket.h>
 
-#include "ml307r_driver.h"
+#include "ml307r/ml307r_driver.h"
 
 LOG_MODULE_REGISTER(ml307r_sample, LOG_LEVEL_INF);
 
