@@ -57,7 +57,7 @@ int init_ml307r(void)
     return 0;
 }
 
-static int  socket_demo(void)
+static int socket_demo(void)
 {
     int sock;
     int ret;
@@ -82,7 +82,7 @@ static int  socket_demo(void)
     {
         LOG_ERR("inet_pton failed");
         zsock_close(sock);
-        return ret ;
+        return ret;
     }
 
     LOG_INF("PPP probe: connect %s:%d", TEST_SERVER_IP, TEST_SERVER_PORT);
@@ -143,13 +143,12 @@ int main(void)
     }
 
     ret = socket_demo();
-    if (ret < 0 )
+    if (ret < 0)
     {
         printk("[FAIL] Socket demo failed: %d\n", ret);
     }
 
     (void)ml307r_driver_stop(modem, true);
-
 
 
     while (1)

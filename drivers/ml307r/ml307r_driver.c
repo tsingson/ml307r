@@ -481,6 +481,58 @@ int ml307r_driver_start(const struct device* dev)
     return 0;
 }
 
+
+int ml307r_driver_stop(const struct device* dev, bool power_off)
+{
+    struct ml307r_driver_data* data = dev->data;
+    const struct ml307r_driver_config* cfg = dev->config;
+    struct net_if* iface;
+
+    if (!data->started)
+    {
+        return 0;
+    }
+
+    k_work_cancel_delayable(&data->init_work);
+
+    iface = modem_ppp_get_iface(&ml307r_ppp);
+    if (iface != NULL)
+    {
+        net_if_carrier_off(iface);
+    }
+
+    if (data->ppp_attached)
+    {
+        modem_ppp_release(&ml307r_ppp);
+        data->ppp_attached = false;
+    }
+
+    if (data->chat_attached)
+    {
+        modem_chat_release(&data->chat);
+        data->chat_attached = false;
+    }
+
+    if (data->uart_pipe != NULL)
+    {
+        (void)modem_pipe_close(data->uart_pipe, K_SECONDS(1));
+        data->uart_pipe = NULL;
+    }
+
+    if (power_off && cfg->power_gpio.port != NULL)
+    {
+        (void)gpio_pin_set_dt(&cfg->power_gpio, 1);
+    }
+
+    data->modem_power_cycled = false;
+    data->failure_count = 0U;
+    data->dial_mode = 0U;
+    data->started = false;
+
+    return 0;
+}
+
+
 int ml307r_driver_wait_ready(const struct device* dev, k_timeout_t timeout)
 {
     struct ml307r_driver_data* data = dev->data;
@@ -520,61 +572,6 @@ int ml307r_driver_cap_print_hello(const struct device* dev)
     return 0;
 }
 
-static int ml307r_driver_stop_impl(struct ml307r_driver_data* data, bool power_off)
-{
-    const struct ml307r_driver_config* cfg = data->self->config;
-    struct net_if* iface;
-
-    if (!data->started)
-    {
-        return 0;
-    }
-
-    k_work_cancel_delayable(&data->init_work);
-    //
-    // iface = modem_ppp_get_iface(cfg->ppp);
-    // if (iface != NULL)
-    // {
-    //     net_if_carrier_off(iface);
-    // }
-
-    if (data->ppp_attached)
-    {
-        modem_ppp_release(cfg->ppp);
-        data->ppp_attached = false;
-    }
-
-    if (data->chat_attached)
-    {
-        modem_chat_release(&data->chat);
-        data->chat_attached = false;
-    }
-
-    if (data->uart_pipe != NULL)
-    {
-        (void)modem_pipe_close(data->uart_pipe, K_SECONDS(1));
-        data->uart_pipe = NULL;
-    }
-
-    if (power_off && cfg->power_gpio.port != NULL)
-    {
-        (void)gpio_pin_set_dt(&cfg->power_gpio, 1);
-    }
-
-    data->modem_power_cycled = false;
-    data->failure_count = 0U;
-    data->dial_mode = 0U;
-    data->started = false;
-
-    return 0;
-}
-
-int ml307r_driver_stop(const struct device* dev, bool power_off)
-{
-    struct ml307r_driver_data* data = dev->data;
-
-    return ml307r_driver_stop_impl(data, power_off);
-}
 
 static int ml307r_driver_init(const struct device* dev)
 {
