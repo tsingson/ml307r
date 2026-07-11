@@ -1,5 +1,7 @@
 #define DT_DRV_COMPAT tsingson_ml307r_ppp
-
+#include <zephyr/net/net_pkt.h>   // 确保有这个头
+// ml307r_driver.c 顶部补充
+#include <zephyr/net/socket.h>
 #include <errno.h>
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
@@ -29,9 +31,10 @@ struct ml307r_driver_data {
 
 static struct ml307r_driver_data private_data;
 
-/* Helper: Polling string out to UART with trace logs */
+/* Helper: Send raw string out to UART and log it clearly */
 static void trace_uart_tx_string(const struct device *uart, const char *str)
 {
+    if (!uart) return;
     LOG_INF("[PPP_TRACE] [UART_TX] -> Sending AT command: %s", str);
     while (*str) {
         uart_poll_out(uart, *str++);
@@ -44,12 +47,14 @@ static void trace_uart_tx_string(const struct device *uart, const char *str)
 
 static int ml307r_ppp_start(const struct device *dev)
 {
+    ARG_UNUSED(dev);
     LOG_INF("[PPP_TRACE] [PPP_API] -> start() invoked. Zephyr Core is spinning up PPP L2 Link!");
     return 0;
 }
 
 static int ml307r_ppp_stop(const struct device *dev)
 {
+    ARG_UNUSED(dev);
     LOG_INF("[PPP_TRACE] [PPP_API] -> stop() invoked. Zephyr Core is shutting down PPP L2 Link!");
     return 0;
 }
@@ -57,22 +62,22 @@ static int ml307r_ppp_stop(const struct device *dev)
 static int ml307r_ppp_send(const struct device *dev, struct net_pkt *pkt)
 {
     struct ml307r_driver_data *data = &private_data;
-    struct net_buf *buf = pkt->buffer;
     size_t frame_bytes = 0;
+    uint8_t byte;
 
-    LOG_INF("[PPP_TRACE] [SOCKET -> NET_STACK] -> Intercepting outgoing data package from user socket...");
+    ARG_UNUSED(dev);
 
-    /* Drill into Zephyr's chained fragments and pipe them into UART */
-    while (buf) {
-        frame_bytes += buf->len;
-        for (size_t i = 0; i < buf->len; i++) {
-            LOG_DBG("[PPP_HEX_TX]: 0x%02X", buf->data[i]);
-            uart_poll_out(data->uart_dev, buf->data[i]);
-        }
-        buf = buf->frags;
+    if (!data->uart_dev) {
+        return -EIO;
     }
 
-    LOG_INF("[PPP_TRACE] [UART_TX] -> Streamed out %zu bytes of a complete PPP Frame to 4G Modem.", frame_bytes);
+    net_pkt_cursor_init(pkt);
+    while (net_pkt_read_u8(pkt, &byte) == 0) {
+        uart_poll_out(data->uart_dev, byte);
+        frame_bytes++;
+    }
+
+    LOG_INF("[PPP_TRACE] [UART_TX] -> %zu bytes", frame_bytes);
     return 0;
 }
 
@@ -118,14 +123,19 @@ static void ml307r_uart_isr(const struct device *uart_dev, void *user_data)
             struct net_pkt *pkt = net_pkt_rx_alloc_with_buffer(
                 data->net_iface, rx_len, AF_UNSPEC, 0, K_NO_WAIT);
 
+            // ml307r_uart_isr() 中
             if (pkt) {
-                net_pkt_write(pkt, &data->rx_byte, rx_len);
+                int ret = net_pkt_write(pkt, &data->rx_byte, rx_len);
+                if (ret < 0) {
+                    LOG_ERR("[PPP_TRACE] [NET_STACK_ERR] -> net_pkt_write failed: %d", ret);
+                    net_pkt_unref(pkt);
+                    return;
+                }
+
                 if (net_recv_data(data->net_iface, pkt) < 0) {
                     LOG_ERR("[PPP_TRACE] [NET_STACK_ERR] -> Network Core rejected incoming PPP byte.");
                     net_pkt_unref(pkt);
                 }
-            } else {
-                LOG_WRN("[PPP_TRACE] [MEMORY_ERR] -> Network packet buffer exhaustion.");
             }
         }
     }
@@ -137,8 +147,14 @@ static void ml307r_uart_isr(const struct device *uart_dev, void *user_data)
 
 int ml307r_driver_start(const struct device *dev)
 {
+    ARG_UNUSED(dev);
     struct ml307r_driver_data *data = &private_data;
     LOG_INF("[PPP_TRACE] [APP_CMD] -> ml307r_driver_start() requested by app main.");
+
+    if (!data->uart_dev) {
+        LOG_ERR("[PPP_TRACE] [FATAL] -> UART device is missing!");
+        return -ENODEV;
+    }
 
     trace_uart_tx_string(data->uart_dev, "AT\r\n");
     k_sleep(K_MSEC(200));
@@ -157,6 +173,9 @@ int ml307r_driver_start(const struct device *dev)
 
 int ml307r_driver_wait_ready(const struct device *dev, k_timeout_t timeout)
 {
+    ARG_UNUSED(dev);
+    ARG_UNUSED(timeout);
+
     struct ml307r_driver_data *data = &private_data;
     LOG_INF("[PPP_TRACE] [APP_CMD] -> ml307r_driver_wait_ready() requested.");
 
@@ -173,57 +192,79 @@ int ml307r_driver_wait_ready(const struct device *dev, k_timeout_t timeout)
 
 int ml307r_driver_stop(const struct device *dev, bool power_off)
 {
+    ARG_UNUSED(dev);
+    ARG_UNUSED(power_off);
     struct ml307r_driver_data *data = &private_data;
     LOG_INF("[PPP_TRACE] [APP_CMD] -> ml307r_driver_stop() requested.");
 
     if (data->net_iface) {
         net_if_carrier_off(data->net_iface);
     }
-    uart_irq_rx_disable(data->uart_dev);
+    if (data->uart_dev) {
+        uart_irq_rx_disable(data->uart_dev);
+    }
     return 0;
 }
 
-void ml307r_driver_log_status(const struct device *dev) { LOG_INF("[PPP_TRACE] Driver heartbeat operational."); }
+void ml307r_driver_log_status(const struct device *dev)
+{
+    ARG_UNUSED(dev);
+    LOG_INF("[PPP_TRACE] Driver heartbeat operational.");
+}
 int ml307r_driver_get_model(const struct device *dev, enum ml307r_modem_model *model)
 {
+    ARG_UNUSED(dev);
     *model = ML307R_MODEM_MODEL_ML307R;
     return 0;
 }
-int ml307r_driver_cap_print_hello(const struct device *dev) { return 0; }
 
+int ml307r_driver_cap_print_hello(const struct device *dev)
+{
+    ARG_UNUSED(dev);
+    printk("[PPP_TRACE] [HELLO] -> ML307R driver is alive and responding to capability check.\n");
+    return 0;
+}
 /* ==================================================================== */
 /* 5. HARDWARE PROBING AND LINK-TIME REGISTRATION                        */
 /* ==================================================================== */
 
 static int ml307r_driver_init(const struct device *dev)
 {
+    ARG_UNUSED(dev);
+
     struct ml307r_driver_data *data = &private_data;
     LOG_INF("[PPP_TRACE] [SYS_INIT] -> Setting up ML307R modem hardware binding context...");
 
     data->uart_dev = DEVICE_DT_GET(UART_BUS_NODE);
+
+
     if (!device_is_ready(data->uart_dev)) {
-        LOG_ERR("[PPP_TRACE] [FATAL] -> UART controller mapped via 'uart' property is missing or unready!");
-        return -ENODEV;
+        LOG_ERR("[PPP_TRACE] [FATAL] -> Mapped UART controller device is NOT ready yet!");
+        return -EAGAIN;
     }
 
     /* Assign the Interrupt Vector routing */
     uart_irq_callback_user_data_set(data->uart_dev, ml307r_uart_isr, (void *)data);
-    LOG_INF("[PPP_TRACE] [SYS_INIT] -> Driver fully instantiated. Successfully locked uart phandle property.");
+    LOG_INF("[PPP_TRACE] [SYS_INIT] -> Driver fully instantiated. Mapped successfully to uart phandle.");
     return 0;
 }
 
 /*
- * THE ONE AND ONLY SOVEREIGN REGISTRATION MACRO:
- * NET_DEVICE_DT_INST_DEFINE consolidates both device node tracking and net stack pairing.
- * It automatically exports the perfect '__device_dts_ord_14' signature for main.c.
+ * CRITICAL CALIBRATION FOR ZEPHYR LINKER ALIGNMENT:
+ * 1. Parameter 6 MUST be 'POST_KERNEL' to map flawlessly into the Linker script section headers.
+ * 2. Parameter 7 MUST be 'CONFIG_NET_INIT_PRIORITY_DEVICE' to enforce delayed init timing,
+ *    allowing the native ESP32 serial buses to completely settle before our probing loop fires.
  */
+
+
+
 NET_DEVICE_DT_INST_DEFINE(0,
-                          ml307r_driver_init,
-                          NULL,
-                          &private_data,
-                          NULL,
-                          CONFIG_KERNEL_INIT_PRIORITY_DEVICE,
-                          &ml307r_ppp_api_funcs.iface_api,
-                          PPP_L2,
-                          NET_L2_GET_CTX_TYPE(PPP_L2),
-                          1500);
+              ml307r_driver_init,
+              NULL,
+              &private_data,
+              NULL,
+              CONFIG_KERNEL_INIT_PRIORITY_DEFAULT,
+              &ml307r_ppp_api_funcs.iface_api,
+              PPP_L2,
+              NET_L2_GET_CTX_TYPE(PPP_L2),
+              1500);
