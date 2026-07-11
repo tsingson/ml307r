@@ -43,7 +43,7 @@ LOG_MODULE_REGISTER(ml307r_sample, LOG_LEVEL_INF);
 #define ML307R_DIAL_CMD_ALT     "ATD*99#"
 #define ML307R_DIAL_CMD_CGDATA  "AT+CGDATA=\"PPP\",1"
 
-#define NETWORK_READY_TIMEOUT_SEC 60
+#define NETWORK_READY_TIMEOUT_SEC 180
 #define SOCKET_TIMEOUT_SEC         5
 
 static const struct device *const uart_dev = DEVICE_DT_GET(ML307R_UART_NODE);
@@ -295,6 +295,7 @@ static void ml307r_chat_callback(struct modem_chat *chat,
 	ARG_UNUSED(chat);
 
 	if (result != MODEM_CHAT_SCRIPT_RESULT_SUCCESS) {
+		c->dial_mode = (c->dial_mode + 1U) % 3U;
 		if (result == MODEM_CHAT_SCRIPT_RESULT_TIMEOUT) {
 			LOG_ERR("AT negotiation timed out (dial did not reach CONNECT), retrying");
 		} else {
@@ -338,7 +339,6 @@ static void ml307r_dial_fail_callback(struct modem_chat *chat, char **argv, uint
 	}
 
 	LOG_ERR("PPP dial failed on %s: %s", dial, reason);
-	c->dial_mode = (c->dial_mode + 1U) % 3U;
 	modem_chat_script_abort(chat);
 }
 
