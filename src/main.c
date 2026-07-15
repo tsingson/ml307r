@@ -6,7 +6,7 @@
 LOG_MODULE_REGISTER(main, CONFIG_LOG_DEFAULT_LEVEL);
 
 /* Safely verify node tracking labels out of dts maps */
-#define AT_UART_NODE DT_NODELABEL(uart1)
+#define AT_UART_NODE DT_NODELABEL(uart2)
 
 /* Static struct initializer compliant with ISO C17 storage specifiers */
 static struct ml307_ctx g_ml307_instance = {

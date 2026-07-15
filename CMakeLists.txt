@@ -6,6 +6,7 @@ zephyr_include_directories(drivers)
 
 target_sources(app PRIVATE
   src/main.c
+  src/ml307r_at.c
 )
 
 add_subdirectory(drivers)

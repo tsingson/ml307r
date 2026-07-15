@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <errno.h>
 #include <zephyr/logging/log.h>
+#include <zephyr/smf.h>
 
 LOG_MODULE_REGISTER(ml307r, CONFIG_LOG_DEFAULT_LEVEL);
 
@@ -141,7 +142,7 @@ static enum smf_state_result state_init_run(void* obj)
     {
         smf_set_state(SMF_CTX(ctx), &lte_states[STATE_SOFTWARE_RESET]);
     }
-    return SMF_STATE_RESULT_CONTINUE;
+    return SMF_EVENT_HANDLED;
 }
 
 static enum smf_state_result state_check_net_run(void* obj)
@@ -164,7 +165,7 @@ static enum smf_state_result state_check_net_run(void* obj)
             k_msleep(2000);
         }
     }
-    return SMF_STATE_RESULT_CONTINUE;
+    return SMF_EVENT_HANDLED;
 }
 
 static enum smf_state_result state_connect_tcp_run(void* obj)
@@ -187,7 +188,7 @@ static enum smf_state_result state_connect_tcp_run(void* obj)
             k_msleep(5000);
         }
     }
-    return SMF_STATE_RESULT_CONTINUE;
+    return SMF_EVENT_HANDLED;
 }
 
 static void state_comm_entry(void* obj)
@@ -209,7 +210,7 @@ static enum smf_state_result state_comm_run(void* obj)
     {
         LOG_WRN("URC Event Intercepted: Socket disconnected.");
         smf_set_state(SMF_CTX(ctx), &lte_states[STATE_RECONNECT_SOCKET]);
-        return SMF_STATE_RESULT_CONTINUE;
+        return SMF_EVENT_HANDLED;
     }
 
     /* 2. Process keeping link alive when ticker rolls over */
@@ -230,7 +231,7 @@ static enum smf_state_result state_comm_run(void* obj)
     }
 
     k_msleep(200);
-    return SMF_STATE_RESULT_CONTINUE;
+    return SMF_EVENT_HANDLED;
 }
 
 static enum smf_state_result state_recon_socket_run(void* obj)
@@ -240,7 +241,7 @@ static enum smf_state_result state_recon_socket_run(void* obj)
     (void)send_at_cmd_wait(ctx, "AT+CIPCLOSE=0", EVENT_AT_OK, AT_TIMEOUT);
     k_msleep(500);
     smf_set_state(SMF_CTX(ctx), &lte_states[STATE_CONNECT_TCP]);
-    return SMF_STATE_RESULT_CONTINUE;
+    return SMF_EVENT_HANDLED;
 }
 
 static enum smf_state_result state_recon_net_run(void* obj)
@@ -255,7 +256,7 @@ static enum smf_state_result state_recon_net_run(void* obj)
 
     ctx->retry_count = 0;
     smf_set_state(SMF_CTX(ctx), &lte_states[STATE_CHECK_NET]);
-    return SMF_STATE_RESULT_CONTINUE;
+    return SMF_EVENT_HANDLED;
 }
 
 static enum smf_state_result state_sw_reset_run(void* obj)
@@ -268,7 +269,7 @@ static enum smf_state_result state_sw_reset_run(void* obj)
 
     k_msleep(7000); /* Allow internal firmware runtime bootstrap initialization */
     smf_set_state(SMF_CTX(ctx), &lte_states[STATE_INIT]);
-    return SMF_STATE_RESULT_CONTINUE;
+    return SMF_EVENT_HANDLED;
 }
 
 /* Strict compile-time mapped state table block */
